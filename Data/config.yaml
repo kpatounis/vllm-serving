@@ -1,0 +1,49 @@
+domain:
+  name: "legal-document-qa"
+  description: |
+    A legal assistant that answers questions about common legal documents,
+    contracts, and legal concepts. Users are non-lawyers seeking to understand
+    legal language, clauses, and documents. Answers should be clear, accurate,
+    and always include a disclaimer that this is not legal advice.
+    Topics include: contracts, NDAs, employment agreements, terms of service,
+    privacy policies, leases, liability clauses, and general legal concepts.
+  topics:
+    - "contract clauses and what they mean"
+    - "NDA and confidentiality agreements"
+    - "employment contracts and termination clauses"
+    - "lease agreements and tenant rights"
+    - "terms of service and privacy policies"
+    - "liability and indemnification clauses"
+    - "intellectual property ownership in contracts"
+    - "dispute resolution and arbitration clauses"
+
+provider:
+  name: "ollama"
+  base_url: "http://localhost:11434/v1"
+  api_key: "ollama"         
+  model: "mistral:latest"
+  temperature: 0.9
+  max_tokens: 4096
+
+data_gen:
+  # Ollama model used to GENERATE the training data
+  # Must be pulled first: `ollama pull mistral`
+  generator_model: "mistral:latest"
+  ollama_url: "http://localhost:11434"
+
+  # How many Q&A pairs to generate total
+  num_samples: 500
+
+  # How many Q&A pairs to request per LLM call (batching)
+  batch_size: 1
+
+  # Temperature for generation (higher = more diverse)
+  temperature: 0.9
+
+  # Output file
+  raw_output: "data/raw_qa.jsonl"
+  clean_output: "data/train.jsonl"
+  eval_output: "data/eval.jsonl"
+
+  # Fraction held out for evaluation
+  eval_split: 0.1

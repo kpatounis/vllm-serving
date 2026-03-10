@@ -1,0 +1,129 @@
+version: "3.9"
+
+networks:
+  llm-net:
+    driver: bridge
+
+services:
+
+  # ── vLLM — Base Model (GPU 0) ─────────────────────────────────────────────
+  # Serves the plain Mistral-7B model.
+  # CUDA_VISIBLE_DEVICES=0 locks it to GPU 0 only.
+  vllm-base:
+    image: vllm/vllm-openai:latest # Official vLLM image with OpenAI-compatible API
+    container_name: vllm-base
+    runtime: nvidia # give gpu access to the container
+    environment:
+      - CUDA_VISIBLE_DEVICES=0 # tell the container to use only gpu 0
+    command: >
+      --model mistralai/Mistral-7B-Instruct-v0.2
+      --port 8001
+      --served-model-name base-model # serve under this name for routing
+      --tensor-parallel-size 1 # only one GPU, so no tensor parallelism. if we had more GPUs, we could set this to 2 or 4 to split the model across them.
+      --max-model-len 4096 # context window size
+      --enable-metrics
+    volumes:
+      # Cache the model so it doesn't re-download on every restart
+      - huggingface-cache:/root/.cache/huggingface
+    ports:
+      - "8001:8001"
+    networks:
+      - llm-net
+    deploy: #gpu capability settings.
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── vLLM — LoRA Fine-tuned Model (GPU 1) ─────────────────────────────────
+  # Loads the same base model but with the legal-document-qa LoRA adapter.
+  # CUDA_VISIBLE_DEVICES=1 locks it to GPU 1 only.
+  vllm-lora:
+    image: vllm/vllm-openai:latest
+    container_name: vllm-lora
+    runtime: nvidia
+    environment:
+      - CUDA_VISIBLE_DEVICES=1
+    command: >
+      --model mistralai/Mistral-7B-Instruct-v0.2
+      --port 8002
+      --served-model-name lora-model
+      --tensor-parallel-size 1
+      --max-model-len 4096 # context window size
+      --enable-lora
+      --lora-modules legal-document-qa=/adapters/legal-document-qa # after mounting the adapter folder point the container to use it.
+      --enable-metrics
+    volumes:
+      - huggingface-cache:/root/.cache/huggingface
+      # Mount the adapter folder from the host into the container
+      - /workspace/output/export:/adapters:ro # mount the adapters.
+    ports:
+      - "8002:8002"
+    networks:
+      - llm-net
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── FastAPI Gateway ────────────────────────────────────────────────────────
+  # Receives requests from Nginx and proxies them to the correct vLLM.
+  # /base/* → vllm-base:8001
+  # /lora/* → vllm-lora:8002
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: gateway
+    environment:
+      - VLLM_BASE_URL=http://vllm-base:8001
+      - VLLM_LORA_URL=http://vllm-lora:8002
+    ports:
+      - "8000:8000"
+    networks:
+      - llm-net
+    depends_on:
+      vllm-base:
+        condition: service_healthy
+      vllm-lora:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ── Nginx ─────────────────────────────────────────────────────────────────
+  # The single entry point. Routes /v1/base/* and /v1/lora/* to the gateway.
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - llm-net
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+volumes:
+  huggingface-cache:

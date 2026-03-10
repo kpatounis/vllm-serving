@@ -1,0 +1,162 @@
+model:
+  base_model_id: "mistralai/Mistral-7B-Instruct-v0.2"
+
+
+domain:
+  name: "legal-document-qa"
+  description: |
+    A legal assistant that answers questions about common legal documents,
+    contracts, and legal concepts. Users are non-lawyers seeking to understand
+    legal language, clauses, and documents. Answers should be clear, accurate,
+    and always include a disclaimer that this is not legal advice.
+    Topics include: contracts, NDAs, employment agreements, terms of service,
+    privacy policies, leases, liability clauses, and general legal concepts.
+  topics:
+    - "contract clauses and what they mean"
+    - "NDA and confidentiality agreements"
+    - "employment contracts and termination clauses"
+    - "lease agreements and tenant rights"
+    - "terms of service and privacy policies"
+    - "liability and indemnification clauses"
+    - "intellectual property ownership in contracts"
+    - "dispute resolution and arbitration clauses"
+
+    
+quantization:
+  load_in_4bit: true
+
+  # Even though weights are stored in 4-bit, actual math runs in bfloat16.
+  # bfloat16 is more numerically stable than float16 — less risk of NaN during training.
+  bnb_4bit_compute_dtype: "bfloat16"
+
+  # NormalFloat4 — a 4-bit format specifically designed for neural network weights.
+  # More accurate than plain int4 for this use case.
+  bnb_4bit_quant_type: "nf4"
+
+  # Quantize the quantization constants too. Saves another ~0.4GB of VRAM.
+  bnb_4bit_use_double_quant: true
+
+
+lora:
+  # Rank — controls adapter size and capacity.
+  # Each adapter is two matrices: (4096×16) and (16×4096) instead of (4096×4096).
+  # r=16 is a good default for domain Q&A. Increase to 32 for more complex domains.
+  r: 16
+
+  # Scaling factor. Rule of thumb: set to 2× rank.
+  # Controls how strongly the adapter influences the model output.
+  lora_alpha: 32
+
+  # Randomly zeros out 5% of adapter weights during training.
+  # Prevents overfitting — important when you have a small dataset.
+  lora_dropout: 0.05
+
+  # Which layers to inject adapters into.
+  # q/k/v/o_proj = attention layers (how the model relates words to each other).
+  # gate/up/down_proj = feed-forward layers (how the model processes information).
+  # Targeting all of them gives the best fine-tuning results.
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+  bias: "none"
+  task_type: "CAUSAL_LM"
+
+training:
+  output_dir: "/workspace/output/checkpoints"  # where checkpoints are saved during training
+  adapter_output_dir: "/workspace/output/adapter"       # where the final adapter is saved
+
+  # Number of full passes through the dataset.
+  # With 450 samples and 3 epochs, the model sees each sample 3 times.
+  num_epochs: 3
+
+  # Number of samples processed at once on the GPU.
+  # 4 is safe for a 24GB RTX 4090 with QLoRA.
+  per_device_train_batch_size: 4
+
+  # Accumulate gradients over 4 batches before updating weights.
+  # Effective batch size = per_device_train_batch_size × gradient_accumulation_steps = 16.
+  # This mimics a batch size of 16 without needing the VRAM for 16 samples at once.
+  gradient_accumulation_steps: 4
+
+  # Recomputes intermediate values during the backward pass instead of storing them.
+  # Cuts VRAM usage ~40% at the cost of ~20% slower training. Essential for 7B on one GPU.
+  gradient_checkpointing: true
+
+  # How big each weight update step is.
+  # 2e-4 is the well-established sweet spot for LoRA fine-tuning.
+  # Too high = unstable training. Too low = very slow convergence.
+  learning_rate: 2.0e-4
+
+  # Learning rate schedule shape.
+  # "cosine" = ramps up during warmup, then gradually decays to near zero.
+  # Smaller steps near the end = finer tuning without overshooting.
+  lr_scheduler: "cosine"
+
+  # Fraction of training steps used for warmup.
+  # Learning rate starts at 0 and ramps up to learning_rate over the first 5% of steps.
+  # Prevents large chaotic updates when LoRA weights are still randomly initialized.
+  warmup_ratio: 0.05
+
+  # Nudges all weights slightly toward zero after every update.
+  # Prevents any single weight from growing too large (overfitting).
+  weight_decay: 0.01
+
+  # Maximum token length per sample. Legal Q&A pairs are short so nothing gets cut.
+  # Increase to 2048 if your answers are very long.
+  max_seq_length: 1024
+
+  # Use bfloat16 precision for intermediate calculations during training.
+  # RTX 4090 supports it. Cuts activation memory in half vs float32.
+  bf16: true
+  fp16: false  # don't use both — bf16 takes priority on modern GPUs
+
+  # Print training loss to console every N steps.
+  # You'll see: step 10: loss=2.3 → step 20: loss=1.8 → ...
+  # Loss should go down. If it goes up something is wrong.
+  logging_steps: 10
+
+  # Save a checkpoint every N steps.
+  # Lets you resume from here if the pod crashes.
+  save_steps: 100
+
+  # Run evaluation on eval.jsonl every N steps.
+  # Eval loss going up while train loss goes down = overfitting.
+  eval_steps: 100
+
+  # Only keep the 3 most recent checkpoints. Older ones are deleted automatically.
+  save_total_limit: 3
+
+  # After training, load the checkpoint with the lowest eval loss (not the last step).
+  # The last step isn't always the best — this ensures you save peak performance.
+  load_best_model_at_end: true
+
+  # Makes training reproducible. Same seed + same data = same result every time.
+  seed: 42
+data_gen:
+  # Ollama model used to GENERATE the training data
+  # Must be pulled first: `ollama pull mistral`
+  generator_model: "mistral:latest"
+  ollama_url: "http://localhost:11434"
+
+  # How many Q&A pairs to generate total
+  num_samples: 500
+
+  # How many Q&A pairs to request per LLM call (batching)
+  batch_size: 1
+
+  # Temperature for generation (higher = more diverse)
+  temperature: 0.9
+
+  # Output file
+  raw_output: "/workspace/Data/raw_qa.jsonl"
+  clean_output: "/workspace/Data/train.jsonl"
+  eval_output: "/workspace/Data/eval.jsonl"
+
+  # Fraction held out for evaluation
+  eval_split: 0.1
